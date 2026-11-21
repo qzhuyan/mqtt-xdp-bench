@@ -1,0 +1,17 @@
+[package]
+name = "mqtt_xdp_bench"
+version = "0.1.0"
+edition = "2024"
+license = "MPL-2.0"
+description = "MQTT connection density benchmark using smoltcp and Linux AF_XDP"
+
+[dependencies]
+anyhow = "1"
+aya = "0.13.1"
+bytes = "1"
+clap = { version = "4.5", features = ["derive"] }
+ctrlc = { version = "3.4", features = ["termination"] }
+libc = "0.2"
+mqttbytes = { version = "0.6", features = ["v5"] }
+smoltcp = { version = "=0.14.0", default-features = false, features = ["alloc", "medium-ethernet", "proto-ipv4", "socket-tcp"] }
+xsk-rs = { version = "=0.11.0", features = ["use_cc_build"] }
