@@ -91,7 +91,7 @@ pub fn run(cfg: &Config, signals: &AtomicUsize) -> Result<(Stats, bool)> {
     let mut next_to_close = 0;
     let mut closing_groups = 0;
     println!(
-        "Broker: {}:{} | Action: {:?} | Clients: {} | Socket set: {SET_SIZE} | RX queues: {} ({} zero-copy) | UMEM: {} MiB | TCP RX/TX: {}/{} B",
+        "Broker: {}:{} | Action: {:?} | Clients: {} | Socket set: {SET_SIZE} | RX queues: {} ({} zero-copy) | UMEM: {} MiB | TCP RX/TX: {}/{} B | FlowSDK parser: {} B",
         cfg.broker,
         cfg.args.port,
         cfg.args.action,
@@ -100,7 +100,8 @@ pub fn run(cfg: &Config, signals: &AtomicUsize) -> Result<(Stats, bool)> {
         net.zero_copy_queues,
         net.queues.len() * POOL_BYTES / (1024 * 1024),
         cfg.args.tcp_buffer,
-        cfg.args.tcp_buffer
+        cfg.args.tcp_buffer,
+        cfg.args.parser_buffer
     );
 
     loop {
@@ -143,7 +144,7 @@ pub fn run(cfg: &Config, signals: &AtomicUsize) -> Result<(Stats, bool)> {
                 )?;
                 let group = &mut groups[id / SET_SIZE];
                 group.sockets.add(tcp);
-                group.sessions.push(Session::new(cfg, us));
+                group.sessions.push(Session::new(cfg, id, us)?);
                 schedule.mark_ready(id / SET_SIZE);
                 stats.opened += 1;
             }

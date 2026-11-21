@@ -1,199 +1,103 @@
-//! MQTT wire operations. Decoding uses mqttbytes; session state lives in session.rs.
-use crate::config::Config;
-use anyhow::{Result, bail, ensure};
-use bytes::{Bytes, BytesMut};
-use mqttbytes::{v4, v5};
+//! Transport framing for the benchmark's body limit and QoS 2 measurements.
+//! FlowSDK owns the incremental parser and all MQTT protocol transitions.
+use anyhow::{Result, ensure};
+use flowsdk::mqtt_serde::{
+    control_packet::MqttControlPacket,
+    mqttv3::connect::MqttConnect,
+    parser::{ParseError, parse_vbi},
+};
 
-fn varint(mut n: usize, out: &mut Vec<u8>) {
-    loop {
-        let digit = (n % 128) as u8;
-        n /= 128;
-        out.push(digit | if n > 0 { 128 } else { 0 });
-        if n == 0 {
-            break;
+pub fn legacy_connect(client_id: String, keep_alive: u16) -> Result<Vec<u8>> {
+    // FlowSDK's v3 engine implements the common 3.x exchanges and emits a
+    // level-4 CONNECT. MQTT 3.1 needs the original name and level on the wire.
+    let mut packet = MqttConnect::new(client_id, keep_alive, true);
+    packet.protocol_name = "MQIsdp".into();
+    packet.protocol_version = 3;
+    Ok(packet.to_bytes()?)
+}
+
+#[derive(Default)]
+pub struct FrameCursor {
+    offset: u32,
+    // First byte, up to four remaining-length bytes, packet ID and reason.
+    prefix: [u8; 8],
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct PubRec {
+    pub id: u16,
+    pub reason: u8,
+}
+
+impl FrameCursor {
+    /// Return the next slice length for the SDK and any completed PUBREC.
+    pub fn chunk(&mut self, bytes: &[u8], max_body: usize) -> Result<(usize, Option<PubRec>)> {
+        if bytes.is_empty() {
+            return Ok((0, None));
         }
-    }
-}
-fn string(out: &mut Vec<u8>, s: &str) {
-    out.extend_from_slice(&(s.len() as u16).to_be_bytes());
-    out.extend_from_slice(s.as_bytes());
-}
-fn frame(header: u8, body: Vec<u8>) -> Bytes {
-    let mut out = Vec::with_capacity(body.len() + 5);
-    out.push(header);
-    varint(body.len(), &mut out);
-    out.extend_from_slice(&body);
-    out.into()
-}
-pub fn connect(cfg: &Config, id: usize) -> Bytes {
-    let a = &cfg.args;
-    let mut body = Vec::new();
-    string(
-        &mut body,
-        if a.mqtt_version == 3 {
-            "MQIsdp"
-        } else {
-            "MQTT"
-        },
-    );
-    body.extend_from_slice(&[a.mqtt_version, 2]);
-    body.extend_from_slice(&a.keep_alive.to_be_bytes());
-    if a.mqtt_version == 5 {
-        body.push(0);
-    }
-    string(&mut body, &format!("{}{id}", a.client_prefix));
-    frame(0x10, body)
-}
-pub fn subscribe(cfg: &Config, id: usize) -> Bytes {
-    let mut body = vec![0, 1];
-    if cfg.args.mqtt_version == 5 {
-        body.push(0);
-    }
-    string(&mut body, &cfg.topic(id));
-    body.push(cfg.args.qos);
-    frame(0x82, body)
-}
-pub fn publish(cfg: &Config, id: usize, pkid: u16) -> Bytes {
-    let a = &cfg.args;
-    let mut body = Vec::new();
-    string(&mut body, &cfg.topic(id));
-    if a.qos != 0 {
-        body.extend_from_slice(&pkid.to_be_bytes());
-    }
-    if a.mqtt_version == 5 {
-        body.push(0);
-    }
-    body.resize(body.len() + a.payload_size, b'x');
-    frame(0x30 | (a.qos << 1), body)
-}
-pub fn ack(header: u8, id: u16) -> Bytes {
-    Bytes::from(vec![header, 2, (id >> 8) as u8, id as u8])
-}
-pub enum Event {
-    Connected(Option<u16>),
-    Subscribed,
-    Received(u8, u16),
-    PubAck(u16, bool),
-    PubRec(u16, bool),
-    PubRel(u16),
-    PubComp(u16),
-    Pong,
-}
-pub fn decode(buf: &mut BytesMut, v: u8, max: usize) -> Result<Option<Event>> {
-    let fh = match mqttbytes::check(buf.iter(), max) {
-        Ok(h) => h,
-        Err(mqttbytes::Error::InsufficientBytes(_)) => return Ok(None),
-        Err(e) => bail!("invalid MQTT frame: {e:?}"),
-    };
-    // The fixed header determines the flags for all non-PUBLISH packets.
-    let h = buf[0];
-    ensure!(
-        matches!(h, 0x20 | 0x40 | 0x50 | 0x62 | 0x70 | 0x90 | 0xd0 | 0xe0) || h >> 4 == 3,
-        "unexpected MQTT header {h:#x}"
-    );
-    if h == 0xd0 {
-        ensure!(fh.frame_length() == 2, "malformed PINGRESP");
-        let _ = buf.split_to(fh.frame_length());
-        return Ok(Some(Event::Pong));
-    }
-    let event = if v == 5 {
-        match v5::read(buf, max).map_err(|e| anyhow::anyhow!("MQTT 5 decode: {e:?}"))? {
-            v5::Packet::ConnAck(a) => {
-                ensure!(
-                    a.code == v5::ConnectReturnCode::Success,
-                    "CONNACK {:?}",
-                    a.code
-                );
-                Event::Connected(a.properties.and_then(|p| p.server_keep_alive))
+        let offset = self.offset as usize;
+        let saved = offset.min(self.prefix.len());
+        let extra = bytes.len().min(self.prefix.len() - saved);
+        self.prefix[saved..saved + extra].copy_from_slice(&bytes[..extra]);
+        let prefix = &self.prefix[..saved + extra];
+        let (body, n) = match parse_vbi(&prefix[1..]) {
+            Ok(header) => header,
+            Err(ParseError::BufferTooShort | ParseError::More(..)) => {
+                self.offset += bytes.len() as u32;
+                return Ok((bytes.len(), None));
             }
-            v5::Packet::SubAck(s) => {
-                ensure!(
-                    s.pkid == 1 && s.return_codes.len() == 1 && (s.return_codes[0] as u8) <= 2,
-                    "subscription rejected"
-                );
-                Event::Subscribed
-            }
-            v5::Packet::PubAck(p) => {
-                ensure!((p.reason as u8) < 128, "PUBLISH rejected: {:?}", p.reason);
-                Event::PubAck(p.pkid, p.reason as u8 == 16)
-            }
-            v5::Packet::PubRec(p) => {
-                ensure!((p.reason as u8) < 128, "PUBLISH rejected: {:?}", p.reason);
-                Event::PubRec(p.pkid, p.reason as u8 == 16)
-            }
-            v5::Packet::PubRel(p) => {
-                ensure!((p.reason as u8) == 0, "PUBREL rejected: {:?}", p.reason);
-                Event::PubRel(p.pkid)
-            }
-            v5::Packet::PubComp(p) => {
-                ensure!((p.reason as u8) == 0, "PUBCOMP rejected: {:?}", p.reason);
-                Event::PubComp(p.pkid)
-            }
-            v5::Packet::Publish(p) => Event::Received(p.qos as u8, p.pkid),
-            _ => bail!("unexpected MQTT packet {h:#x}"),
+            Err(e) => return Err(e.into()),
+        };
+        ensure!(
+            body <= max_body,
+            "incoming MQTT packet exceeds --max-packet"
+        );
+        let end = 1 + n + body;
+        let consumed = bytes.len().min(end - offset);
+        self.offset += consumed as u32;
+        if self.offset as usize == end {
+            self.offset = 0;
+            let start = 1 + n;
+            let reason = if body >= 3 && matches!(prefix[0], 0x50 | 0x62) {
+                prefix[start + 2]
+            } else {
+                0
+            };
+            // FlowSDK's PubRelReceived event omits the delivery failure reason.
+            ensure!(
+                prefix[0] != 0x62 || reason == 0,
+                "PUBREL rejected: {reason:#x}"
+            );
+            let pubrec = (prefix[0] == 0x50 && body >= 2).then(|| PubRec {
+                id: u16::from_be_bytes([prefix[start], prefix[start + 1]]),
+                reason,
+            });
+            return Ok((consumed, pubrec));
         }
-    } else {
-        match v4::read(buf, max).map_err(|e| anyhow::anyhow!("MQTT decode: {e:?}"))? {
-            v4::Packet::ConnAck(a) => {
-                ensure!(
-                    a.code == v4::ConnectReturnCode::Success,
-                    "CONNACK {:?}",
-                    a.code
-                );
-                Event::Connected(None)
-            }
-            v4::Packet::SubAck(s) => {
-                ensure!(
-                    s.pkid == 1
-                        && matches!(
-                            s.return_codes.as_slice(),
-                            [v4::SubscribeReasonCode::Success(_)]
-                        ),
-                    "subscription rejected"
-                );
-                Event::Subscribed
-            }
-            v4::Packet::PubAck(p) => Event::PubAck(p.pkid, false),
-            v4::Packet::PubRec(p) => Event::PubRec(p.pkid, false),
-            v4::Packet::PubRel(p) => Event::PubRel(p.pkid),
-            v4::Packet::PubComp(p) => Event::PubComp(p.pkid),
-            v4::Packet::Publish(p) => Event::Received(p.qos as u8, p.pkid),
-            _ => bail!("unexpected MQTT packet {h:#x}"),
-        }
-    };
-    ensure!(
-        !matches!(
-            event,
-            Event::PubAck(0, _) | Event::PubRec(0, _) | Event::PubRel(0) | Event::PubComp(0)
-        ),
-        "zero MQTT packet identifier"
-    );
-    Ok(Some(event))
+        Ok((consumed, None))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
-    fn fragmented_and_coalesced_control_packets() {
-        let mut input = BytesMut::from(&[0x40, 3, 0][..]);
-        assert!(decode(&mut input, 5, 64).unwrap().is_none());
-        input.extend_from_slice(&[7, 16, 0xd0, 0]);
-        assert!(matches!(
-            decode(&mut input, 5, 64).unwrap(),
-            Some(Event::PubAck(7, true))
-        ));
-        assert!(matches!(
-            decode(&mut input, 5, 64).unwrap(),
-            Some(Event::Pong)
-        ));
-        assert!(input.is_empty());
+    fn observes_fragmented_pubrec_without_consuming_the_next_frame() {
+        let mut cursor = FrameCursor::default();
+        assert_eq!(cursor.chunk(&[0x50], 64).unwrap(), (1, None));
+        assert_eq!(cursor.chunk(&[3, 0], 64).unwrap(), (2, None));
+        assert_eq!(
+            cursor.chunk(&[7, 16, 0xd0, 0], 64).unwrap(),
+            (2, Some(PubRec { id: 7, reason: 16 }))
+        );
+        assert_eq!(cursor.chunk(&[0xd0, 0], 64).unwrap(), (2, None));
+        assert!(cursor.chunk(&[0x30, 127], 64).is_err());
     }
+
     #[test]
-    fn rejects_a_broker_failure_and_oversized_packet() {
-        let mut rejected = BytesMut::from(&[0x40, 3, 0, 1, 0x87][..]);
-        assert!(decode(&mut rejected, 5, 64).is_err());
-        let mut too_big = BytesMut::from(&[0x30, 127][..]);
-        assert!(decode(&mut too_big, 4, 64).is_err());
+    fn preserves_level_three_connect() {
+        let bytes = legacy_connect("bench".into(), 60).unwrap();
+        assert_eq!(&bytes[2..11], b"\0\x06MQIsdp\x03");
     }
 }

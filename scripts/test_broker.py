@@ -110,9 +110,13 @@ def main():
                 check_interrupt()
                 clients = int(os.environ.get("DENSITY_CLIENTS", 130))
                 text = run("--clients", str(clients), "--connect-rate", "2000", "--keep-alive", "1",
-                           "--duration", "3")
+                           "--duration", "5")
                 check_stats(text, **{"Peak online": clients, "Total CONNACK": clients})
-                assert int(re.search(r"^PINGRESP: (\d+)", text, re.M)[1]) >= clients * 2, text
+                pings = int(re.search(r"^PINGREQ: (\d+)", text, re.M)[1])
+                pongs = int(re.search(r"^PINGRESP: (\d+)", text, re.M)[1])
+                # The 250 ms scheduling margin gives at least six ping cycles
+                # per client in the five-second hold with a one-second keep-alive.
+                assert pings == pongs and pongs >= clients * 6, text
                 print(text)
                 failure = subprocess.run([*BASE, "--clients", "2", "--port", "19883"],
                                          capture_output=True, text=True, timeout=10)

@@ -74,6 +74,9 @@ pub struct Args {
     /// Bytes reserved per direction per smoltcp socket.
     #[arg(long, default_value_t = 128)]
     pub tcp_buffer: usize,
+    /// Initial FlowSDK receive buffer per client. It grows for larger packets.
+    #[arg(long, default_value_t = 8, value_parser = clap::value_parser!(u32).range(1..=268435460))]
+    pub parser_buffer: u32,
     /// Maximum incoming MQTT packet body size in bytes.
     #[arg(long, default_value_t = 65536)]
     pub max_packet: usize,
@@ -190,12 +193,11 @@ impl Config {
             );
         }
         if args.action == Action::Sub {
+            let filter = args
+                .topic
+                .replace("{client}", &(args.clients - 1).to_string());
             ensure!(
-                args.topic
-                    .replace("{client}", &(args.clients - 1).to_string())
-                    .len()
-                    <= 65535
-                    && mqttbytes::valid_filter(&args.topic),
+                flowsdk::mqtt_serde::validate_topic_filter(&filter).is_ok(),
                 "invalid subscription filter"
             );
         }
@@ -263,5 +265,13 @@ mod tests {
     fn rejects_insufficient_or_duplicate_ips() {
         assert!(config("10.0.0.10-24", "1000000").is_err());
         assert!(config("10.0.0.2,10.0.0.2", "1").is_err());
+    }
+
+    #[test]
+    fn validates_the_subscription_filter_after_client_expansion() {
+        let mut args = config("10.0.0.2", "1").unwrap().args;
+        args.action = Action::Sub;
+        args.topic = format!("{}{{client}}", "a".repeat(65534));
+        assert_eq!(Config::new(args).unwrap().topic(0).len(), 65535);
     }
 }

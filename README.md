@@ -1,6 +1,6 @@
 # mqtt_xdp_bench
 
-A Linux MQTT benchmark for mostly idle connections, small publishes, and subscribers. The client uses smoltcp for Ethernet, ARP, IPv4 and TCP. xsk-rs supplies the AF_XDP RX/TX queues. The default workload connects every client to a broker and maintains its MQTT session with keep-alives.
+A Linux MQTT benchmark for mostly idle connections, small publishes, and subscribers. Each client uses FlowSDK’s sans-I/O MQTT state machine. smoltcp handles Ethernet, ARP, IPv4 and TCP. xsk-rs supplies the AF_XDP RX/TX queues. The default workload connects every client to a broker and maintains its MQTT session with keep-alives.
 
 ## Build
 
@@ -54,7 +54,21 @@ One event-loop thread services every RX queue on the selected interface. The XDP
 
 Each queue has 1,024 UMEM frames of 4 KiB shared across clients. By default the program attaches native XDP and lets the AF_XDP bind negotiate copy or zero-copy. The startup line reports how many queues negotiated zero-copy. Select `--xdp-mode zero-copy` to require it, `copy` to force copying with native XDP, or `generic` for generic XDP with copying. The link MTU exposed to smoltcp is 1500 bytes. On a veth test link, disable TX checksum offload on the peer so the wire checksums are present. [Linux AF_XDP documentation](https://docs.kernel.org/networking/af_xdp.html)
 
-Clients use sets of 64 TCP sockets. The receive path maps destination IPv4 and port directly to the owning set. Only sets with incoming traffic, connection ramp-up or expired deadlines are serviced. TCP buffers come from one arena with 128 bytes per direction per connection by default. MQTT packets can span multiple TCP windows. Partial input and unsent output use temporary storage. The parser releases empty input buffers. `--max-packet` bounds an incoming MQTT body.
+Clients use sets of 64 TCP sockets. The receive path maps destination IPv4 and port directly to the owning set. Only sets with incoming traffic, connection ramp-up or expired deadlines are serviced. TCP buffers come from one arena with 128 bytes per direction per connection by default. MQTT packets can span multiple TCP windows. The benchmark feeds received fragments and timer expirations to one FlowSDK `MqttEngine<Timestamp>` per connection and keeps unsent engine output until TCP accepts it.
+
+FlowSDK 0.8.2 is built with `alloc` and `strict-protocol-compliance`. Each engine starts with an 8-byte parser buffer. Use `--parser-buffer` to tune its initial capacity independently of `--tcp-buffer`. The parser grows and reuses its allocation as larger packets arrive. `--max-packet` bounds the incoming MQTT body. The benchmark disables reconnect and session recovery, allows one outgoing QoS publication in flight per client and uses the engine’s next timer deadline to schedule work. An idle client requests a PINGREQ 250 ms before its negotiated keep-alive deadline. For MQTT 3.1 the benchmark uses FlowSDK’s packet encoder to emit the historical `MQIsdp` CONNECT header. FlowSDK drives the subsequent exchanges.
+
+An x86-64 release probe retained one MQTT 5 engine per client after CONNECT and an in-memory CONNACK. The probe stored its engines in a contiguous vector. The live allocation column includes the engine object and its outstanding heap allocations. The final column is the median process RSS increase per client over three fresh processes. RSS depends on allocator rounding and which pages were touched.
+
+| FlowSDK build and clock | Initial parser | Engine object | Live allocation/client | RSS increase/client |
+| --- | ---: | ---: | ---: | ---: |
+| `std`, `Instant`, sessionless, 10k clients | 64 B | 1,584 B | 1,776 B | 1,868 B |
+| `std`, `Timestamp`, benchmark options, 20k | 8 B | 1,560 B | 1,682 B | 1,750 B |
+| `alloc`, `Timestamp`, benchmark options, 20k | 8 B | 1,328 B | 1,450 B | 1,513 B |
+
+With `alloc` and the SDK's default 16 KiB initial parser capacity, live allocations were 17,840 bytes per engine in this probe. Starting the tuned engine with a one-byte buffer still yielded 1,450 bytes after CONNACK. Reducing the queue limits alone saved zero allocated bytes in the idle case because those queues allocate on demand. Enabling `shared-payloads` also yielded 1,450 allocated bytes with the benchmark options. [FlowSDK engine](https://github.com/emqx/flowsdk/blob/v0.8.2/src/mqtt_client/engine.rs)
+
+To isolate the parser setting on real connections, three fresh runs each connected 10,000 idle clients to Mosquitto with a one-second keep-alive. At full count the load generator used 35.6 MiB RSS with an 8-byte parser, 36.1 MiB with a 64-byte parser and 75.5 MiB with a 16 KiB parser. All three runs received every ping reply and closed with zero errors.
 
 Live output shows online clients, CONNACKs, subscriptions, publishes, acknowledgements, deliveries, pings, errors and process RSS. The final summary includes RSS when all clients were first online and peak process RSS.
 
@@ -85,9 +99,9 @@ sudo prlimit --nofile=1000200:1000200 -- env BENCH_BIN=target/release/mqtt_xdp_b
 
 The workload uses MQTT 5, 16 source IPv4 addresses, a 60-second keep-alive and a 75-second hold at full connection count. The fixture uses generic AF_XDP copy mode. A separate 130-client test exercised native XDP copy mode through an IPv4 router.
 
-The load generator and Mosquitto 2.0.22 ran on a four-core Intel Core i5-4590 with Linux 7.0.0-43-generic.
+For historical comparison, the original client at commit `928acc1` used the benchmark’s own MQTT state machine. These measurements were taken with Mosquitto 2.0.22 on a four-core Intel Core i5-4590 with Linux 7.0.0-43-generic.
 
-| Measurement | Release run |
+| Measurement | Original client (928acc1) |
 | --- | ---: |
 | Connections attempted / acknowledged / peak online | 1,000,000 / 1,000,000 / 1,000,000 |
 | Client RSS at full count | 843,728 KiB (824 MiB) |
@@ -100,4 +114,18 @@ The load generator and Mosquitto 2.0.22 ran on a four-core Intel Core i5-4590 wi
 
 The RSS includes the client's packet pools and shared state. Broker memory and kernel allocations are additional. The latency summary includes ramp-up, hold and shutdown. This run used two virtual Ethernet queues. Physical NIC zero-copy performance and EC2 instance capacity require measurements on the target host.
 
-The MQTTBenchServer benchmark repeated this workload against a stateless acknowledgement endpoint and measured live ping latency and process memory from 10,000 to one million clients.
+### MQTTBenchServer comparison
+
+The original client and the tuned FlowSDK client each connected one million MQTT 5 clients to the same broker revision on this host. Both runs used generic AF_XDP on the two-queue veth pair, an 8,000 connections/s ramp, a 60-second keep-alive and a 75-second hold. MQTTBenchServer confirmed one million simultaneous connections in each run. [MQTTBenchServer revision tested](https://github.com/qzhuyan/MQTTBenchServer/tree/c3d2cd76bda07645af83f51630e2f6c73f6f00bb)
+
+| Measurement | Original client (928acc1) | Tuned FlowSDK client |
+| --- | ---: | ---: |
+| Client process RSS at full count | 843,848 KiB (824.1 MiB) | 2,313,700 KiB (2.21 GiB) |
+| Client RSS per connection | 864 B | 2,369 B |
+| Client CPU over 60 seconds at full count | 32.0% of one core | 32.8% of one core |
+| Mean ping round trip | 1.434 ms | 1.504 ms |
+| p95 upper bound | 4.095 ms | 4.095 ms |
+| PINGREQ sent / PINGRESP received | 1,880,708 / 1,880,708 | 1,886,758 / 1,886,758 |
+| Client errors through shutdown | 0 | 0 |
+
+The FlowSDK run used 1,505 additional bytes per connection at this density. For host sizing, allow additional memory for the OS and any colocated broker. The QoS publish check also sent 10,000 32-byte messages per QoS level. MQTTBenchServer counted all 30,000, and the client completed every QoS 1 and QoS 2 acknowledgement.
