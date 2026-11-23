@@ -343,9 +343,8 @@ checksum = "1c66915cc5391097de7a2b0b972e8505aa33c0df401fd3a6811dbdb32881ba48"
 
 [[package]]
 name = "flowsdk"
-version = "0.8.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3e543e7bc5ba6260902967a3188957da8ac218bf66cf1822a7e31bd60aedd883"
+version = "0.8.3"
+source = "git+https://github.com/emqx/flowsdk.git?rev=b763d1c4d1d8666ffd489ff34b052003b4162bb0#b763d1c4d1d8666ffd489ff34b052003b4162bb0"
 dependencies = [
  "hex",
  "serde",

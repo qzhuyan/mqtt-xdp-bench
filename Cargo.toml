@@ -12,6 +12,6 @@ bytes = "1"
 clap = { version = "4.5", features = ["derive"] }
 ctrlc = { version = "3.4", features = ["termination"] }
 libc = "0.2"
-flowsdk = { version = "=0.8.2", default-features = false, features = ["alloc", "strict-protocol-compliance"] }
+flowsdk = { git = "https://github.com/emqx/flowsdk.git", rev = "b763d1c4d1d8666ffd489ff34b052003b4162bb0", default-features = false, features = ["alloc", "strict-protocol-compliance"] }
 smoltcp = { version = "=0.14.0", default-features = false, features = ["alloc", "medium-ethernet", "proto-ipv4", "socket-tcp"] }
 xsk-rs = { version = "=0.11.0", features = ["use_cc_build"] }

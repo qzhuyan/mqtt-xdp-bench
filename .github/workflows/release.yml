@@ -1,0 +1,113 @@
+name: Release binaries
+
+on:
+  pull_request:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build and test ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    outputs:
+      commit: ${{ steps.checkout.outputs.commit }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-24.04
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+    env:
+      TARGET: ${{ matrix.target }}
+      BPF_CLANG: /usr/bin/clang
+      CLANG: /usr/bin/clang
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        id: checkout
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes build-essential clang llvm libclang-dev libelf-dev zlib1g-dev pkg-config m4
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+
+      - name: Build and test the release binary
+        run: |
+          cargo build --locked --release --target "$TARGET"
+          cargo test --locked --release --target "$TARGET"
+
+      - name: Check release tag against the binary version
+        if: github.ref_type == 'tag' && !github.event.deleted
+        run: |
+          version=$("target/$TARGET/release/mqtt_xdp_bench" --version)
+          expected_tag="v${version#mqtt_xdp_bench }"
+          if [[ "$GITHUB_REF_NAME" != "$expected_tag" ]]; then
+            echo "Tag $GITHUB_REF_NAME does not match the built binary. Expected $expected_tag." >&2
+            exit 1
+          fi
+
+      - name: Package and smoke-test the binary
+        run: |
+          package="mqtt_xdp_bench-$TARGET"
+          dist=target/release-dist
+          stage=$(mktemp -d)
+          mkdir -p "$stage/$package" "$dist"
+          install -s "target/$TARGET/release/mqtt_xdp_bench" "$stage/$package/"
+          cp LICENSE README.md "$stage/$package/"
+          python3 scripts/package-licenses.py "$TARGET" "$stage/$package/third-party"
+          "$stage/$package/mqtt_xdp_bench" --help
+          tar -czf "$dist/$package.tar.gz" -C "$stage" "$package"
+          cd "$dist"
+          sha256sum "$package.tar.gz" > "$package.tar.gz.sha256"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: mqtt_xdp_bench-${{ matrix.target }}
+          path: |
+            target/release-dist/*.tar.gz
+            target/release-dist/*.sha256
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    name: Publish GitHub Release
+    if: github.event_name == 'push' && github.ref_type == 'tag' && !github.event.deleted
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: mqtt_xdp_bench-*
+          merge-multiple: true
+          path: dist
+
+      - name: Verify and publish archives
+        working-directory: dist
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          BUILD_COMMIT: ${{ needs.build.outputs.commit }}
+        run: |
+          sha256sum --check -- mqtt_xdp_bench-{x86_64,aarch64}-unknown-linux-gnu.tar.gz.sha256
+          prerelease=false
+          if [[ ${TAG%%+*} == *-* ]]; then
+            prerelease=true
+          fi
+          tag_commit=$(gh api "repos/{owner}/{repo}/commits/refs/tags/$TAG" --jq '.sha')
+          if [[ "$tag_commit" != "$BUILD_COMMIT" ]]; then
+            echo "Tag $TAG points to $tag_commit. The archives were built from $BUILD_COMMIT." >&2
+            exit 1
+          fi
+          gh release create "$TAG" --verify-tag --target "$BUILD_COMMIT" --generate-notes --prerelease="$prerelease" -- *.tar.gz *.sha256
