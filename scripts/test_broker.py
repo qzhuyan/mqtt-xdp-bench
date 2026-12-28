@@ -112,6 +112,8 @@ def main():
                 text = run("--clients", str(clients), "--connect-rate", "2000", "--keep-alive", "1",
                            "--duration", "5")
                 check_stats(text, **{"Peak online": clients, "Total CONNACK": clients})
+                kib = int(re.search(r"^RSS at full connection count: (\d+) KiB$", text, re.M)[1])
+                assert kib > 0 and f"RSS per connection at full count: {kib * 1024 / clients:.1f} B" in text, text
                 pings = int(re.search(r"^PINGREQ: (\d+)", text, re.M)[1])
                 pongs = int(re.search(r"^PINGRESP: (\d+)", text, re.M)[1])
                 # The 250 ms scheduling margin gives at least six ping cycles

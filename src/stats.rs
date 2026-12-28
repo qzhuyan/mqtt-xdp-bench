@@ -104,6 +104,8 @@ impl Stats {
         );
         if let Some(kib) = self.full_rss {
             println!("RSS at full connection count: {kib} KiB");
+            let bytes_per_connection = kib as f64 * 1024.0 / self.peak as f64;
+            println!("RSS per connection at full count: {bytes_per_connection:.1} B");
         }
         println!("PubAckNoMatch: {}", self.no_match);
         println!(

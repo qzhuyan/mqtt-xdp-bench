@@ -1,8 +1,11 @@
 use anyhow::{Context, Result, bail, ensure};
 use clap::{Parser, ValueEnum};
+use flowsdk::mqtt_client::{MqttClientOptions, OperationTimeouts};
 use std::{
     collections::HashMap,
     net::{Ipv4Addr, ToSocketAddrs},
+    sync::Arc,
+    time::Duration,
 };
 
 pub const FIRST_PORT: u16 = 1024;
@@ -85,8 +88,38 @@ pub struct Args {
     pub timeout: u32,
 }
 
+impl Args {
+    fn mqtt_options(&self) -> MqttClientOptions {
+        let timeout = Some(Duration::from_secs(self.timeout.into()));
+        let mut options = MqttClientOptions::builder()
+            .peer("") // smoltcp owns the peer address, and reconnect is disabled.
+            .mqtt_version(self.mqtt_version)
+            .keep_alive(self.keep_alive)
+            .ping_timeout_multiplier(1)
+            .clean_start(true)
+            .sessionless(true)
+            .reconnect(false)
+            .auto_ack(true)
+            .parser_buffer_size(self.parser_buffer as usize)
+            .receive_maximum(1)
+            .max_event_count(8)
+            .max_outgoing_packet_count(8)
+            .max_incoming_buffer_bytes(self.max_packet + 5)
+            .operation_timeouts(OperationTimeouts {
+                // The benchmark grants a fresh timeout for each QoS 2 acknowledgement.
+                publish: timeout.filter(|_| self.qos != 2),
+                subscribe: timeout,
+                ..OperationTimeouts::default()
+            })
+            .build();
+        options.retransmit_on_timer = false; // TCP supplies ordered, reliable delivery.
+        options
+    }
+}
+
 pub struct Config {
     pub args: Args,
+    pub mqtt_options: Arc<MqttClientOptions>,
     pub broker: Ipv4Addr,
     pub ips: Vec<Ipv4Addr>,
     by_ip: HashMap<Ipv4Addr, usize>,
@@ -208,6 +241,7 @@ impl Config {
             .map(|(i, ip)| (ip, i))
             .collect();
         Ok(Self {
+            mqtt_options: Arc::new(args.mqtt_options()),
             args,
             broker,
             ips,

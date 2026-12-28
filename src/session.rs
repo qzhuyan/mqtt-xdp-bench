@@ -6,10 +6,7 @@ use crate::{
 use anyhow::{Result, bail, ensure};
 use bytes::{Buf, Bytes};
 use flowsdk::{
-    mqtt_client::{
-        MqttClientOptions, MqttEngine, MqttEvent, OperationTimeouts, PublishCommand,
-        SubscribeCommand,
-    },
+    mqtt_client::{MqttEngine, MqttEvent, PublishCommand, SharedMqttEngine, SubscribeCommand},
     time::Timestamp,
 };
 use smoltcp::socket::tcp::{Socket, State};
@@ -36,7 +33,7 @@ enum Phase {
 }
 
 pub struct Session {
-    mqtt: Box<MqttEngine<Timestamp>>,
+    mqtt: Box<SharedMqttEngine<Timestamp>>,
     phase: Phase,
     pub online: bool,
     out: Bytes,
@@ -59,32 +56,13 @@ pub struct Session {
 impl Session {
     pub fn new(c: &Config, id: usize, now: u64) -> Result<Self> {
         let a = &c.args;
-        let timeout = Some(Duration::from_secs(a.timeout.into()));
-        let mut options = MqttClientOptions::builder()
-            .peer("") // smoltcp owns the peer address, and reconnect is disabled.
-            .client_id(format!("{}{id}", a.client_prefix))
-            .mqtt_version(a.mqtt_version)
-            .keep_alive(a.keep_alive)
-            .ping_timeout_multiplier(1)
-            .clean_start(true)
-            .sessionless(true)
-            .reconnect(false)
-            .auto_ack(true)
-            .parser_buffer_size(a.parser_buffer as usize)
-            .receive_maximum(1)
-            .max_event_count(8)
-            .max_outgoing_packet_count(8)
-            .max_incoming_buffer_bytes(a.max_packet + 5)
-            .operation_timeouts(OperationTimeouts {
-                // The benchmark grants a fresh timeout for each QoS 2 acknowledgement.
-                publish: timeout.filter(|_| a.qos != 2),
-                subscribe: timeout,
-                ..OperationTimeouts::default()
-            })
-            .build();
-        options.retransmit_on_timer = false; // TCP supplies ordered, reliable delivery.
+        let mqtt = MqttEngine::try_new_shared_at(
+            c.mqtt_options.clone(),
+            format!("{}{id}", a.client_prefix),
+            stamp(now),
+        )?;
         Ok(Self {
-            mqtt: Box::new(MqttEngine::try_new_at(options, stamp(now))?),
+            mqtt: Box::new(mqtt),
             phase: Phase::Tcp,
             online: false,
             out: Bytes::new(),
@@ -431,8 +409,8 @@ mod tests {
     use crate::config::Args;
     use clap::Parser;
 
-    fn connecting_client() -> (Config, Session, Stats) {
-        let config = Config::new(Args::parse_from([
+    fn client_config() -> Config {
+        Config::new(Args::parse_from([
             "test",
             "--interface",
             "bench0",
@@ -445,9 +423,31 @@ mod tests {
             "--qos",
             "2",
             "--clients",
-            "1",
+            "2",
+            "--client-prefix",
+            "test-",
         ]))
-        .unwrap();
+        .unwrap()
+    }
+
+    #[test]
+    fn sessions_share_options_and_send_distinct_client_ids() {
+        let config = client_config();
+        let mut first = Session::new(&config, 0, 0).unwrap();
+        let mut second = Session::new(&config, 1, 0).unwrap();
+        assert!(std::ptr::eq(
+            first.mqtt.options().template(),
+            second.mqtt.options().template()
+        ));
+        for (session, id) in [(&mut first, "test-0"), (&mut second, "test-1")] {
+            session.mqtt.connect_at(stamp(0)).unwrap();
+            let connect = session.mqtt.take_outgoing_at(stamp(0)).unwrap();
+            assert!(connect.ends_with(id.as_bytes()));
+        }
+    }
+
+    fn connecting_client() -> (Config, Session, Stats) {
+        let config = client_config();
         let mut session = Session::new(&config, 0, 0).unwrap();
         session.mqtt.connect_at(stamp(0)).unwrap();
         session.mqtt.take_outgoing_at(stamp(0)).unwrap();

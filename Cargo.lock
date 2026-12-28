@@ -343,9 +343,9 @@ checksum = "1c66915cc5391097de7a2b0b972e8505aa33c0df401fd3a6811dbdb32881ba48"
 
 [[package]]
 name = "flowsdk"
-version = "0.8.5"
+version = "0.8.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "35ef995345e7ac23aad99a3f906ce0d9833c77cdab27197bdf8c312fb71de8e8"
+checksum = "35d7f4c7bffaa8980a41f9263e1bbba2cb08af9fcee3933779a3563b95607876"
 dependencies = [
  "hex",
  "serde",
@@ -500,7 +500,7 @@ checksum = "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a"
 
 [[package]]
 name = "mqtt_xdp_bench"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "aya",
