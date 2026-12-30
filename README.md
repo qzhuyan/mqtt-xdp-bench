@@ -16,7 +16,7 @@ Use a Linux kernel with BPF and AF_XDP enabled. The build embeds the XDP program
 
 ## Releases
 
-Push a tag matching `v` plus the package version in `Cargo.toml` (for example, `v0.2.0` for version `0.2.0`). CI builds and tests both architectures and publishes the archives to GitHub Releases. A version with a prerelease identifier, such as `0.2.0-rc.1`, produces a GitHub prerelease. Pull requests run the same build and tests.
+Push a tag matching `v` plus the package version in `Cargo.toml` (for example, `v0.2.1` for version `0.2.1`). CI builds and tests both architectures and publishes the archives to GitHub Releases. A version with a prerelease identifier, such as `0.2.1-rc.1`, produces a GitHub prerelease. Pull requests run the same build and tests.
 
 Ubuntu 24.04 is the CI build and runtime test baseline for x86-64 and Arm64. The binaries use glibc, libelf and zlib. On an older distribution or one with an older glibc, build from source using the instructions above. Each archive includes dependency licenses and notices under `third-party/`.
 
