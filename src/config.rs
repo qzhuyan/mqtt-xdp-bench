@@ -77,6 +77,9 @@ pub struct Args {
     /// Milliseconds between outgoing publishes on each client.
     #[arg(long, default_value_t = 0)]
     pub interval: u32,
+    /// AF_XDP receive frames per queue (power of two). TX keeps 512 frames.
+    #[arg(long, default_value_t = 512)]
+    pub rx_frames: u32,
     /// Bytes reserved per direction per smoltcp socket.
     #[arg(long, default_value_t = 128)]
     pub tcp_buffer: usize,
@@ -129,6 +132,10 @@ pub struct Config {
 }
 impl Config {
     pub fn new(args: Args) -> Result<Self> {
+        ensure!(
+            args.rx_frames.is_power_of_two(),
+            "--rx-frames must be a positive power of two"
+        );
         let mut ips = Vec::new();
         for item in args.ifaddr.split(',') {
             let (first, last) = item
@@ -298,6 +305,15 @@ mod tests {
         assert_eq!(cfg.client_id(cfg.ips[0], 1023), None);
         assert_eq!(cfg.client_id(cfg.broker, FIRST_PORT), None);
     }
+    #[test]
+    fn rejects_invalid_rx_frame_counts_before_opening_xdp() {
+        for frames in [0, 511, 513] {
+            let mut args = config("10.0.0.2", "1").unwrap().args;
+            args.rx_frames = frames;
+            assert!(Config::new(args).is_err());
+        }
+    }
+
     #[test]
     fn rejects_insufficient_or_duplicate_ips() {
         assert!(config("10.0.0.10-24", "1000000").is_err());

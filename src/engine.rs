@@ -3,7 +3,7 @@ use crate::{
     scheduler::{ConnectPacer, Scheduler},
     session::{NEVER, Session},
     stats::Stats,
-    xdp::{Network, POOL_BYTES},
+    xdp::Network,
 };
 use anyhow::{Context, Result};
 use smoltcp::{
@@ -98,7 +98,7 @@ pub fn run(cfg: &Config, signals: &AtomicUsize) -> Result<(Stats, bool)> {
         cfg.args.clients,
         net.queues.len(),
         net.zero_copy_queues,
-        net.queues.len() * POOL_BYTES / (1024 * 1024),
+        net.umem_bytes as f64 / (1024.0 * 1024.0),
         cfg.args.tcp_buffer,
         cfg.args.tcp_buffer,
         cfg.args.parser_buffer

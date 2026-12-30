@@ -16,14 +16,35 @@ use xsk_rs::{
     config::{BindFlags, LibxdpFlags, SocketConfig, UmemConfig},
 };
 
-const FRAMES: u32 = 1024;
-pub const POOL_BYTES: usize = FRAMES as usize * 4096;
+const TX_FRAMES: u32 = 512;
+
+fn queue_configs(mode: Mode, rx_frames: u32) -> Result<(UmemConfig, SocketConfig)> {
+    // Preserve xsk-rs's default ring sizes unless the larger pool needs more slots.
+    let mut umem = UmemConfig::builder();
+    let mut socket = SocketConfig::builder();
+    if rx_frames > UmemConfig::default().fill_queue_size().get() {
+        umem.fill_queue_size(rx_frames.try_into()?);
+    }
+    if rx_frames > SocketConfig::default().rx_queue_size().get() {
+        socket.rx_queue_size(rx_frames.try_into()?);
+    }
+    let flags = match mode {
+        Mode::Native => BindFlags::empty(),
+        Mode::Copy | Mode::Generic => BindFlags::XDP_COPY,
+        Mode::ZeroCopy => BindFlags::XDP_ZEROCOPY,
+    };
+    socket
+        .libxdp_flags(LibxdpFlags::XSK_LIBXDP_FLAGS_INHIBIT_PROG_LOAD)
+        .bind_flags(flags | BindFlags::XDP_USE_NEED_WAKEUP);
+    Ok((umem.build()?, socket.build()))
+}
 
 // Retaining the Ebpf owns the attachment and maps for the lifetime of the sockets.
 pub struct Network {
     pub queues: Vec<Queue>,
     pub mac: EthernetAddress,
     pub zero_copy_queues: usize,
+    pub umem_bytes: u64,
     _program: Ebpf,
     polls: Vec<libc::pollfd>,
 }
@@ -96,8 +117,12 @@ impl Network {
         let mut queues = Vec::new();
         let mut polls = Vec::new();
         let mut zero_copy_queues = 0;
+        let (umem, socket) = queue_configs(cfg.args.xdp_mode, cfg.args.rx_frames)?;
+        let frames = TX_FRAMES + cfg.args.rx_frames;
+        let umem_bytes =
+            u64::from(frames) * u64::from(umem.frame_size().get()) * indices.len() as u64;
         for id in indices {
-            let q = Queue::open(name, id, cfg.args.xdp_mode)
+            let q = Queue::open(name, id, umem, socket, frames)
                 .with_context(|| format!("open AF_XDP on {name} queue {id}"))?;
             let fd = q.rx.fd().as_raw_fd();
             let mut opts = libc::xdp_options { flags: 0 };
@@ -129,6 +154,7 @@ impl Network {
             mac,
             _program: bpf,
             zero_copy_queues,
+            umem_bytes,
             polls,
         })
     }
@@ -185,21 +211,18 @@ pub struct Queue {
     id: u32,
 }
 impl Queue {
-    fn open(name: &str, id: u32, mode: Mode) -> Result<Self> {
-        let (pool, mut frames) = Umem::new(UmemConfig::default(), FRAMES.try_into()?, false)?;
-        let mode = match mode {
-            Mode::Native => BindFlags::empty(),
-            Mode::Copy | Mode::Generic => BindFlags::XDP_COPY,
-            Mode::ZeroCopy => BindFlags::XDP_ZEROCOPY,
-        };
-        let config = SocketConfig::builder()
-            .libxdp_flags(LibxdpFlags::XSK_LIBXDP_FLAGS_INHIBIT_PROG_LOAD)
-            .bind_flags(mode | BindFlags::XDP_USE_NEED_WAKEUP)
-            .build();
+    fn open(
+        name: &str,
+        id: u32,
+        umem: UmemConfig,
+        config: SocketConfig,
+        count: u32,
+    ) -> Result<Self> {
+        let (pool, mut frames) = Umem::new(umem, count.try_into()?, false)?;
         // One freshly allocated UMEM and one XSK per unique (interface, queue).
         let (tx, rx, rings) = unsafe { Socket::new(config, &pool, &name.parse()?, id) }?;
         let (fill, completion) = rings.context("missing UMEM rings")?;
-        let refill = frames.split_off(frames.len() / 2);
+        let refill = frames.split_off(TX_FRAMES as usize);
         let mut q = Self {
             tx,
             rx,
@@ -323,5 +346,27 @@ impl Device for Queue {
             tx: &mut self.tx,
             free: &mut self.tx_free,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn receive_pool_and_both_rings_cover_the_requested_burst() {
+        for rx in [512, 4096] {
+            let (umem, socket) = queue_configs(Mode::Generic, rx).unwrap();
+            assert_eq!(
+                umem.fill_queue_size().get(),
+                rx.max(UmemConfig::default().fill_queue_size().get())
+            );
+            assert_eq!(
+                socket.rx_queue_size().get(),
+                rx.max(SocketConfig::default().rx_queue_size().get())
+            );
+            let mib = (TX_FRAMES + rx) * umem.frame_size().get() / (1024 * 1024);
+            assert_eq!(mib, if rx == 512 { 4 } else { 18 });
+        }
     }
 }
