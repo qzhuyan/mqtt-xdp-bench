@@ -83,6 +83,11 @@ impl Session {
         })
     }
 
+    pub fn schedule_publish(&mut self, at: u64) {
+        self.publish_at = at;
+        self.wake = self.wake.min(at);
+    }
+
     pub fn finished(&self) -> bool {
         self.phase == Phase::Done
     }
@@ -122,6 +127,10 @@ impl Session {
                     s.online += 1;
                     s.peak = s.peak.max(s.online);
                     self.deadline = NEVER;
+                    // Mixed publishers wait for the full population before their first send.
+                    if c.args.action != Action::Pub {
+                        self.publish_at = NEVER;
+                    }
                     self.phase = if c.args.action == Action::Sub {
                         self.operation_id = self.mqtt.subscribe_at(
                             SubscribeCommand::single(c.topic(id), c.args.qos),
@@ -359,7 +368,7 @@ impl Session {
             self.wake = self.deadline.min(mqtt_due).min(self.qos2_ack_due);
             if !stop
                 && self.phase == Active
-                && c.args.action == Action::Pub
+                && self.publish_at != NEVER
                 && self.sent_at == NEVER
                 && !target_done
             {
@@ -378,7 +387,13 @@ impl Session {
                     if c.args.qos == 2 {
                         self.qos2_ack_due = now + timeout;
                     }
-                    self.publish_at = now + u64::from(c.args.interval) * 1000;
+                    let period = u64::from(c.args.interval) * 1000;
+                    self.publish_at = if c.mixed_publishers > 0 {
+                        // Preserve the publisher's slot and skip missed turns after a slow ACK.
+                        now + (period - (now - self.publish_at) % period)
+                    } else {
+                        now + period
+                    };
                     continue;
                 }
                 self.wake = self.wake.min(self.publish_at);

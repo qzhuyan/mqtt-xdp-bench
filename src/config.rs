@@ -69,6 +69,9 @@ pub struct Args {
     /// Seconds to hold after ramp-up. Zero runs until completion or Ctrl-C.
     #[arg(long, default_value_t = 0)]
     pub duration: u32,
+    /// Share of idle-mode clients that publish during the hold (0..1 or 0%..100%).
+    #[arg(long, value_name = "RATIO", conflicts_with = "messages")]
+    pub publisher_ratio: Option<String>,
     #[arg(long, default_value_t = 1000)]
     pub messages: u64,
     #[arg(long, default_value_t=0, value_parser=clap::value_parser!(u8).range(0..=2))]
@@ -77,8 +80,13 @@ pub struct Args {
     pub topic: String,
     #[arg(long, default_value_t = 32)]
     pub payload_size: usize,
-    /// Milliseconds between outgoing publishes on each client.
-    #[arg(long, default_value_t = 0)]
+    /// Milliseconds between publishes per client. Defaults to 1000 with --publisher-ratio, otherwise 0.
+    #[arg(
+        long,
+        default_value_t = 0,
+        hide_default_value = true,
+        default_value_if("publisher_ratio", clap::builder::ArgPredicate::IsPresent, "1000")
+    )]
     pub interval: u32,
     /// AF_XDP receive frames per queue (power of two). TX keeps 512 frames.
     #[arg(long, default_value_t = 512)]
@@ -95,6 +103,35 @@ pub struct Args {
     /// Deadline in seconds for connection setup and protocol acknowledgements.
     #[arg(long, default_value_t=15, value_parser=clap::value_parser!(u32).range(1..))]
     pub timeout: u32,
+}
+
+fn publisher_count(input: &str, clients: usize) -> Result<usize> {
+    // Decimal arithmetic keeps exact boundaries such as 0.29 * 100 at 29.
+    let (value, scale) = match input.strip_suffix('%') {
+        Some(percent) => (percent, 100_u128),
+        None => (input, 1_u128),
+    };
+    let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
+    let digits = format!("{whole}{fraction}");
+    ensure!(
+        !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()),
+        "expected --publisher-ratio as a decimal or percentage, e.g. 0.01 or 1%"
+    );
+    let numerator: u64 = digits.parse().context("invalid --publisher-ratio")?;
+    let denominator = 10_u128
+        .checked_pow(fraction.len() as u32)
+        .and_then(|v| v.checked_mul(scale))
+        .context("too many decimal places in --publisher-ratio")?;
+    ensure!(
+        u128::from(numerator) <= denominator,
+        "--publisher-ratio must be between 0 and 1 or 0% and 100%"
+    );
+    let count = (u128::from(numerator) * clients as u128 / denominator) as usize;
+    ensure!(
+        count > 0 || numerator == 0,
+        "--publisher-ratio selects fewer than one publisher for {clients} clients"
+    );
+    Ok(count)
 }
 
 impl Args {
@@ -128,6 +165,7 @@ impl Args {
 
 pub struct Config {
     pub args: Args,
+    pub mixed_publishers: usize,
     pub mqtt_options: Arc<MqttClientOptions>,
     pub broker: Ipv4Addr,
     pub ips: Vec<Ipv4Addr>,
@@ -236,7 +274,21 @@ impl Config {
             !args.topic.is_empty() && !args.topic.contains('\0'),
             "invalid topic"
         );
-        if args.action == Action::Pub {
+        let mixed_publishers = if let Some(ratio) = &args.publisher_ratio {
+            ensure!(
+                args.action == Action::Idle,
+                "--publisher-ratio requires --action idle"
+            );
+            let count = publisher_count(ratio, args.clients)?;
+            ensure!(
+                count == 0 || args.interval > 0,
+                "--publisher-ratio requires a positive --interval"
+            );
+            count
+        } else {
+            0
+        };
+        if args.action == Action::Pub || mixed_publishers > 0 {
             ensure!(
                 !args.topic.contains(['+', '#']) && args.topic.len() + 1 + suffix <= 65535,
                 "invalid publish topic"
@@ -258,6 +310,7 @@ impl Config {
             .map(|(i, ip)| (ip, i))
             .collect();
         Ok(Self {
+            mixed_publishers,
             mqtt_options: Arc::new(args.mqtt_options()),
             args,
             broker,
@@ -333,5 +386,63 @@ mod tests {
         args.action = Action::Sub;
         args.topic = format!("{}{{client}}", "a".repeat(65534));
         assert_eq!(Config::new(args).unwrap().topic(0).len(), 65535);
+    }
+
+    #[test]
+    fn publisher_ratio_counts_fixed_clients_exactly() {
+        for (ratio, clients, expected) in [
+            ("0", 10, 0),
+            ("0%", 10, 0),
+            ("1", 10, 10),
+            ("100%", 10, 10),
+            ("1%", 1_000_000, 10_000),
+            ("0.01", 1_000_000, 10_000),
+            ("0.125%", 1_000_000, 1_250),
+            ("0.29", 100, 29),
+            ("25%", 10, 2),
+        ] {
+            assert_eq!(
+                publisher_count(ratio, clients).unwrap(),
+                expected,
+                "{ratio}"
+            );
+        }
+        for invalid in [
+            "", "%", ".", "1.1", "101%", "-1%", "1%%", "1.2.3", "NaN", "inf", "0.1%",
+        ] {
+            assert!(publisher_count(invalid, 100).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn validates_the_mixed_workload_before_opening_xdp() {
+        let parse = |extra: &[&str]| {
+            let args = Args::try_parse_from(
+                [
+                    "test",
+                    "--interface",
+                    "bench0",
+                    "--host",
+                    "10.0.0.1",
+                    "--ifaddr",
+                    "10.0.0.2",
+                    "--publisher-ratio",
+                    "1%",
+                ]
+                .into_iter()
+                .chain(extra.iter().copied()),
+            )?;
+            Config::new(args)
+        };
+        let cfg = parse(&[]).unwrap();
+        assert_eq!((cfg.mixed_publishers, cfg.args.interval), (10, 1000));
+        assert_eq!(parse(&["--interval", "250"]).unwrap().args.interval, 250);
+        assert_eq!(config("10.0.0.2", "10").unwrap().args.interval, 0);
+        assert!(parse(&["--interval", "0"]).is_err());
+        assert!(parse(&["--topic", "test/#"]).is_err());
+        assert!(parse(&["--messages", "5"]).is_err());
+        for action in ["pub", "sub"] {
+            assert!(parse(&["--action", action]).is_err());
+        }
     }
 }

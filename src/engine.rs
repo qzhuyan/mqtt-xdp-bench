@@ -54,6 +54,24 @@ fn tick(start: Instant, now: Instant) -> u64 {
     now.duration_since(start).as_micros() as u64
 }
 
+fn publisher_offset(id: usize, publishers: usize, interval_ms: u32) -> u64 {
+    let period = u128::from(interval_ms) * 1000;
+    // Leave time for the event loop to wake up before the hold ends. At high
+    // density the last slot would otherwise be less than one poll away.
+    let margin = (period / 50).min(20_000);
+    (margin + (period - 2 * margin) * id as u128 / publishers as u128) as u64
+}
+
+fn start_publishers(cfg: &Config, groups: &mut [Group<'_>], schedule: &mut Scheduler, now: u64) {
+    for id in 0..cfg.mixed_publishers {
+        let offset = publisher_offset(id, cfg.mixed_publishers, cfg.args.interval);
+        groups[id / SET_SIZE].sessions[id % SET_SIZE].schedule_publish(now + offset);
+    }
+    for group in 0..cfg.mixed_publishers.div_ceil(SET_SIZE) {
+        schedule.mark_ready(group);
+    }
+}
+
 pub fn run(cfg: &Config, signals: &AtomicUsize) -> Result<(Stats, bool)> {
     let mut net = Network::open(cfg)?;
     let mut if_cfg = IfConfig::new(HardwareAddress::Ethernet(net.mac));
@@ -108,6 +126,16 @@ pub fn run(cfg: &Config, signals: &AtomicUsize) -> Result<(Stats, bool)> {
         cfg.args.tcp_buffer,
         cfg.args.parser_buffer
     );
+
+    let mut ramping = true;
+    if cfg.args.publisher_ratio.is_some() {
+        println!(
+            "Fixed publishers: {}\nIdle clients: {}\nPublisher interval: {} ms",
+            cfg.mixed_publishers,
+            cfg.args.clients - cfg.mixed_publishers,
+            cfg.args.interval
+        );
+    }
 
     loop {
         let now = Instant::now();
@@ -193,6 +221,10 @@ pub fn run(cfg: &Config, signals: &AtomicUsize) -> Result<(Stats, bool)> {
             {
                 let smoltcp::socket::Socket::Tcp(tcp) = socket;
                 let id = g * SET_SIZE + i;
+                // Other groups can still be waiting for their turn to disconnect.
+                if stopping && id < cfg.mixed_publishers {
+                    session.schedule_publish(NEVER);
+                }
                 match session.drive(tcp, cfg, id, us, group.closing, &mut stats) {
                     Ok(deadline) => next = next.min(deadline),
                     Err(e) => {
@@ -230,11 +262,18 @@ pub fn run(cfg: &Config, signals: &AtomicUsize) -> Result<(Stats, bool)> {
             stats.live(cfg.args.clients);
             next_report = now + Duration::from_secs(1);
         }
-        if end_at.is_none()
-            && cfg.args.duration > 0
-            && stats.connected + failed_connects == cfg.args.clients
-        {
-            end_at = Some(now + Duration::from_secs(cfg.args.duration.into()));
+        if cfg.mixed_publishers > 0 && stats.errors != 0 {
+            // A partial population cannot provide the requested mix.
+            stopping = true;
+        }
+        if ramping && !stopping && stats.connected + failed_connects == cfg.args.clients {
+            ramping = false;
+            if cfg.mixed_publishers > 0 {
+                start_publishers(cfg, &mut groups, &mut schedule, us);
+            }
+            if cfg.args.duration > 0 {
+                end_at = Some(now + Duration::from_secs(cfg.args.duration.into()));
+            }
         }
         if (stopping || stats.opened == cfg.args.clients) && stats.done == stats.opened {
             break;
@@ -261,4 +300,19 @@ pub fn run(cfg: &Config, signals: &AtomicUsize) -> Result<(Stats, bool)> {
         net.report_stats();
     }
     Ok((stats, signals.load(Ordering::Relaxed) > 0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn staggers_publishers_within_the_hold_boundaries() {
+        assert_eq!(publisher_offset(0, 10_000, 1000), 20_000);
+        assert_eq!(publisher_offset(5_000, 10_000, 1000), 500_000);
+        assert!(publisher_offset(9_999, 10_000, 1000) < 980_000);
+        assert_eq!(publisher_offset(0, 1, 1), 20);
+        assert_eq!(publisher_offset(1, 2, 1), 500);
+        assert!(publisher_offset(999_999, 1_000_000, u32::MAX) < u64::from(u32::MAX) * 1000);
+    }
 }

@@ -30,6 +30,25 @@ def run(*args):
     return result.stdout
 
 
+def check_mixed_publishers():
+    # A slow ramp also catches publishers sending before the full population is online.
+    with subprocess.Popen(["mosquitto_sub", "-h", HOST, "-t", "mixed/+", "-F", "%t",
+                           "-q", "1", "-C", "4", "-W", "10"], stdout=subprocess.PIPE,
+                          text=True) as subscriber:
+        try:
+            text = run("--clients", "10", "--connect-rate", "10", "--publisher-ratio", "25%",
+                       "--interval", "500", "--duration", "1", "--mqtt-version", "4",
+                       "--topic", "mixed", "--qos", "1")
+            check_stats(text, **{"Peak online": 10, "Fixed publishers": 2, "Idle clients": 8,
+                                 "Total Sent": 4, "Total Acked": 4})
+            topics, _ = subscriber.communicate(timeout=5)
+            assert subscriber.returncode == 0, topics
+            assert sorted(topics.splitlines()) == ["mixed/0", "mixed/0", "mixed/1", "mixed/1"], topics
+        finally:
+            if subscriber.poll() is None:
+                subscriber.kill()
+
+
 def check_sub(version, qos):
     with tempfile.TemporaryFile(mode="w+") as output:
         child = subprocess.Popen([*BASE, "--action", "sub", "--clients", "2", "--messages", "1",
@@ -108,6 +127,7 @@ def main():
                     return
                 if sys.argv[1:]:
                     raise ValueError("use --density followed by benchmark arguments")
+                check_mixed_publishers()
                 for version in (3, 4, 5):
                     for qos in (0, 1, 2):
                         text = run("--action", "pub", "--clients", "3", "--messages", "4",

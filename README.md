@@ -55,6 +55,18 @@ sudo target/release/mqtt_xdp_bench --interface ens5 --ifaddr 10.10.0.10 \
   --topic bench/events --payload-size 32 --qos 1 --mqtt-version 5
 ```
 
+To keep a fixed share of clients publishing during an idle hold, set `--publisher-ratio` to a fraction or percentage. For example, `1%` and `0.01` both select 10,000 publishers and 990,000 idle clients from a total of one million.
+
+```sh
+sudo target/release/mqtt_xdp_bench --interface ens5 --ifaddr 10.10.0.10-25 \
+  --host 10.10.0.100 --clients 1000000 --connect-rate 12000 --duration 180 \
+  --publisher-ratio 1% --interval 1000 --topic bench/events --qos 1
+```
+
+The default action is `idle`. With `--publisher-ratio`, each process rounds the publisher count down and assigns the lowest client IDs to publish on their own topics. A positive ratio must select at least one client. Use `0%` for all idle or `100%` for all publishing. The startup output shows both counts.
+
+Publishing starts once all clients are online. The benchmark staggers sends across each interval (default 1,000 ms), leaving 2% at each end, capped at 20 ms per side. It skips missed turns and keeps both roles connected until the hold ends or you interrupt it. A client error ends the mixed run. Use `--duration` for this workload. The separate `--action pub` workload uses `--messages` and starts publishing as each client connects. The final publish rate includes ramp-up and shutdown.
+
 Subscribe until interrupted. The filter is literal unless it contains `{client}`, which expands to the client's index. Use another publisher to supply the messages.
 
 ```sh
