@@ -96,6 +96,8 @@ To isolate the FlowSDK 0.8.2 parser setting on real connections, three fresh run
 
 Live output shows online clients, CONNACKs, subscriptions, publishes, acknowledgements, deliveries, pings, errors and process RSS. When all requested clients are first online, the benchmark samples client process RSS. The final summary reports this sample in KiB and in bytes per connection (KiB × 1024 ÷ clients), plus peak RSS. Fixed costs such as packet pools contribute more bytes per connection at smaller client counts.
 
+Connection latency starts on the event-loop iteration that initiates TCP connect and ends on the iteration that processes a successful MQTT CONNACK. This includes TCP setup, MQTT negotiation and local scheduling. Failed attempts contribute to the error count only.
+
 The mean ping time is the sum of elapsed times divided by the number of PINGRESPs received. Each sample starts on the event-loop iteration that finishes copying PINGREQ into the client's TCP send buffer and ends on the iteration that parses the matching PINGRESP. It includes event-loop scheduling, transport and broker time. Publish latency starts when the client prepares a PUBLISH and ends at PUBACK for QoS 1 or PUBCOMP for QoS 2. P95 is the upper edge of a power-of-two histogram bucket.
 
 ## Verify

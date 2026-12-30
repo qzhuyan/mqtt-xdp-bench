@@ -41,6 +41,7 @@ pub struct Session {
     // Identifiers awaiting PUBREL for our delivery-completion metric.
     deliveries: Vec<u16>,
     completed: u64,
+    // Until CONNACK the first publish deadline is still the connection start.
     publish_at: u64,
     sent_at: u64,
     ping_at: u64,
@@ -114,6 +115,8 @@ impl Session {
                         "CONNACK reason {}",
                         r.reason_code
                     );
+                    s.connect_latency
+                        .add(Duration::from_micros(now - self.publish_at));
                     self.online = true;
                     s.connected += 1;
                     s.online += 1;

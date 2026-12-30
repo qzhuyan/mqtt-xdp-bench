@@ -61,6 +61,7 @@ pub struct Stats {
     pub pongs: u64,
     pub done: usize,
     pub errors: usize,
+    pub connect_latency: Latency,
     pub ping_latency: Latency,
     pub publish_latency: Latency,
 }
@@ -113,6 +114,7 @@ impl Stats {
             self.sent as f64 / elapsed.as_secs_f64(),
             self.received as f64 / elapsed.as_secs_f64()
         );
+        self.connect_latency.show("Connection start to CONNACK");
         self.ping_latency.show("PINGREQ to PINGRESP");
         self.publish_latency.show("PUBLISH to MQTT acknowledgement");
     }
