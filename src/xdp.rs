@@ -132,6 +132,26 @@ impl Network {
             polls,
         })
     }
+    pub fn report_stats(&self) {
+        for q in &self.queues {
+            // Fill-ring starvation and descriptor errors are distinct diagnostics.
+            // Adding the counters would not give a count of lost packets.
+            match q.rx.fd().xdp_statistics() {
+                Ok(s) => println!(
+                    "AF_XDP queue {}: rx_dropped={} rx_ring_full={} rx_fill_ring_empty_descs={} rx_invalid_descs={} tx_invalid_descs={} tx_ring_empty_descs={}",
+                    q.id,
+                    s.rx_dropped(),
+                    s.rx_ring_full(),
+                    s.rx_fill_ring_empty_descs(),
+                    s.rx_invalid_descs(),
+                    s.tx_invalid_descs(),
+                    s.tx_ring_empty_descs()
+                ),
+                Err(e) => eprintln!("AF_XDP queue {}: statistics unavailable: {e}", q.id),
+            }
+        }
+    }
+
     pub fn wait(&mut self, timeout: Duration) -> io::Result<()> {
         let ms = timeout.as_micros().div_ceil(1000).min(1000) as i32;
         // FDs belong to the live queues and the slice has one entry per queue.
@@ -162,6 +182,7 @@ pub struct Queue {
     tx_free: Vec<FrameDesc>,
     refill: Vec<FrameDesc>,
     pending: Option<FrameDesc>,
+    id: u32,
 }
 impl Queue {
     fn open(name: &str, id: u32, mode: Mode) -> Result<Self> {
@@ -188,6 +209,7 @@ impl Queue {
             tx_free: frames,
             refill,
             pending: None,
+            id,
         };
         q.service()?;
         Ok(q)

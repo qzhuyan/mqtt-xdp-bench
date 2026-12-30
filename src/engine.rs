@@ -245,5 +245,8 @@ pub fn run(cfg: &Config, signals: &AtomicUsize) -> Result<(Stats, bool)> {
         }
     }
     stats.summary(start.elapsed());
+    if cfg.args.xdp_stats {
+        net.report_stats();
+    }
     Ok((stats, signals.load(Ordering::Relaxed) > 0))
 }

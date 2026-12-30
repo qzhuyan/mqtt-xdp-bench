@@ -65,6 +65,8 @@ All modes use clean sessions. MQTT protocol levels 3, 4 and 5 correspond to MQTT
 
 ## Transport and memory
 
+Use `--xdp-stats` to print Linux socket counters for each RX queue at shutdown. They cover the entire run, including ramp and shutdown. An empty fill ring, a full RX ring and invalid descriptors are separate diagnostics. Their sum cannot measure packet loss. If a counter query fails the benchmark reports it on stderr and keeps the MQTT result.
+
 One event-loop thread services every RX queue on the selected interface. The XDP filter matches the broker, client IPv4 addresses, and ARP targets. Other traffic passes to Linux. The filter operates on untagged Ethernet and unfragmented IPv4. MQTT traffic is plaintext TCP. A managed BPF attachment detaches when the process exits.
 
 Each queue has 1,024 UMEM frames of 4 KiB shared across clients. By default the program attaches native XDP and lets the AF_XDP bind negotiate copy or zero-copy. The startup line reports how many queues negotiated zero-copy. Select `--xdp-mode zero-copy` to require it, `copy` to force copying with native XDP, or `generic` for generic XDP with copying. The link MTU exposed to smoltcp is 1500 bytes. On a veth test link, disable TX checksum offload on the peer so the wire checksums are present. [Linux AF_XDP documentation](https://docs.kernel.org/networking/af_xdp.html)

@@ -48,6 +48,9 @@ pub struct Args {
     pub port: u16,
     #[arg(long, value_enum, default_value = "native")]
     pub xdp_mode: Mode,
+    /// Print Linux AF_XDP socket counters per hardware queue at shutdown.
+    #[arg(long)]
+    pub xdp_stats: bool,
     #[arg(long, value_enum, default_value = "idle")]
     pub action: Action,
     #[arg(long, default_value_t = 1000)]
