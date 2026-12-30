@@ -53,6 +53,15 @@ def check_sub(version, qos):
                 child.wait()
 
 
+def check_paced_close():
+    # Three groups start closing at least 0, 0.5 and 1 s after the hold.
+    text = run("--clients", "130", "--connect-rate", "2000", "--duration", "1",
+               "--close-rate", "128")
+    check_stats(text, **{"Peak online": 130, "Total CONNACK": 130})
+    elapsed = float(re.search(r"^Duration: ([0-9.]+) s$", text, re.M)[1])
+    assert elapsed >= 2.0, text
+
+
 def check_interrupt():
     child = subprocess.Popen([*BASE, "--clients", "2", "--keep-alive", "1"], text=True,
                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -108,6 +117,7 @@ def main():
                         check_sub(version, qos)
                     print(f"MQTT level {version}: publish and subscribe QoS 0/1/2 passed", flush=True)
                 check_interrupt()
+                check_paced_close()
                 clients = int(os.environ.get("DENSITY_CLIENTS", 130))
                 text = run("--clients", str(clients), "--connect-rate", "2000", "--keep-alive", "1",
                            "--duration", "5")

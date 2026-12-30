@@ -89,6 +89,11 @@ pub fn run(cfg: &Config, signals: &AtomicUsize) -> Result<(Stats, bool)> {
     let mut end_at = None;
     let mut stopping = false;
     let mut next_to_close = 0;
+    let mut next_close_at = start;
+    let close_interval = cfg.args.close_rate.map(|rate| {
+        let group_us = SET_SIZE as u64 * 1_000_000;
+        Duration::from_micros(group_us.div_ceil(u64::from(rate.get())))
+    });
     let mut closing_groups = 0;
     println!(
         "Broker: {}:{} | Action: {:?} | Clients: {} | Socket set: {SET_SIZE} | RX queues: {} ({} zero-copy) | UMEM: {} MiB | TCP RX/TX: {}/{} B | FlowSDK parser: {} B",
@@ -115,7 +120,7 @@ pub fn run(cfg: &Config, signals: &AtomicUsize) -> Result<(Stats, bool)> {
         stopping |= interrupts > 0 || end_at.is_some_and(|at| now >= at);
         // Limit outstanding disconnects so the steady-state RX/TX frame pools
         // can also carry the FIN/ACK exchange during a large shutdown.
-        if stopping {
+        if stopping && now >= next_close_at {
             while closing_groups < DRAIN_GROUPS && next_to_close < stats.opened.div_ceil(SET_SIZE) {
                 let group = &mut groups[next_to_close];
                 if group.sessions.iter().any(|s| !s.finished()) {
@@ -124,6 +129,14 @@ pub fn run(cfg: &Config, signals: &AtomicUsize) -> Result<(Stats, bool)> {
                     schedule.mark_ready(next_to_close);
                 }
                 next_to_close += 1;
+                if group.closing
+                    && let Some(interval) = close_interval
+                {
+                    // Start each interval at release so a delayed poll cannot
+                    // release several groups to catch up.
+                    next_close_at = now + interval;
+                    break;
+                }
             }
         }
         if !stopping {
@@ -226,16 +239,15 @@ pub fn run(cfg: &Config, signals: &AtomicUsize) -> Result<(Stats, bool)> {
         if (stopping || stats.opened == cfg.args.clients) && stats.done == stats.opened {
             break;
         }
-        if stopping
+        let close_deadline = (stopping
             && closing_groups < DRAIN_GROUPS
-            && next_to_close < stats.opened.div_ceil(SET_SIZE)
-        {
-            continue;
-        }
+            && next_to_close < stats.opened.div_ceil(SET_SIZE))
+        .then_some(next_close_at);
         let ramp = (!stopping && stats.opened < cfg.args.clients).then(|| pacer.next_at());
         let deadline = ramp
             .into_iter()
             .chain(end_at.filter(|_| !stopping))
+            .chain(close_deadline)
             .fold(next_report, Instant::min);
         let wait = schedule
             .wait_duration(Instant::now(), Some(deadline))

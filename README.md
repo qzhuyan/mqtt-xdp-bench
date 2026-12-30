@@ -45,6 +45,8 @@ sudo target/release/mqtt_xdp_bench --interface ens5 \
 
 For one million clients to the same broker IP and port, supply at least 16 source addresses, for example `--ifaddr 10.10.0.10-25 --clients 1000000`. Each address provides 62,500 source ports beginning at 1024. Source addresses can also be comma-separated. Supply `--gateway` for an off-subnet broker. For `--duration 0`, idle sessions stay open until interrupted. The first Ctrl-C requests an MQTT disconnect and TCP close. A second requests immediate termination.
 
+For idle runs, `--close-rate N` paces graceful shutdown after the hold or first Ctrl-C. The rate is an average target in clients per second for this process. The first group of up to 64 clients starts closing immediately. Each later group waits at least 64/N seconds from the previous release. Delayed polls do not trigger catch-up bursts. A second Ctrl-C still exits immediately. Omitting the flag keeps the original shutdown behavior.
+
 Publish a 32-byte payload at QoS 1. Each publisher appends its zero-based client index to the topic, as in the reference benchmark.
 
 ```sh

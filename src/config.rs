@@ -57,6 +57,9 @@ pub struct Args {
     pub clients: usize,
     #[arg(long, default_value_t = 1000)]
     pub connect_rate: usize,
+    /// Pace idle shutdown in groups of 64, in clients/s for this process.
+    #[arg(long)]
+    pub close_rate: Option<std::num::NonZeroU32>,
     #[arg(long, default_value = "mqtt_xdp_")]
     pub client_prefix: String,
     #[arg(long, default_value_t=5, value_parser=clap::value_parser!(u8).range(3..=5))]
@@ -218,6 +221,10 @@ impl Config {
         if u32::from(broker) & mask != subnet && args.gateway.is_none() {
             bail!("off-subnet broker requires --gateway");
         }
+        ensure!(
+            args.close_rate.is_none() || args.action == Action::Idle,
+            "--close-rate requires --action idle"
+        );
         let suffix = (args.clients - 1).to_string().len();
         ensure!(
             !args.client_prefix.contains('\0')
